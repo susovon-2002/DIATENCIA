@@ -2,14 +2,13 @@ from flask import Flask, jsonify, render_template_string, request
 import feedparser
 import requests
 from bs4 import BeautifulSoup
-import threading
 import time
 
 app = Flask(__name__)
 
 # ---------------- NEWS SOURCES ----------------
 RSS_FEEDS = [
-    # Google News
+    # Google News searches
     "https://news.google.com/rss/search?q=accident+OR+fire+OR+earthquake+OR+flood+OR+explosion+OR+crime&hl=en-IN&gl=IN&ceid=IN:en",
     "https://news.google.com/rss/search?q=disaster+OR+shooting+OR+terror+attack+OR+landslide&hl=en-IN&gl=IN&ceid=IN:en",
     "https://news.google.com/rss/search?q=cyclone+OR+tsunami+OR+storm+warning+OR+heavy+rain+alert&hl=en-IN&gl=IN&ceid=IN:en",
@@ -69,13 +68,14 @@ COUNTRIES = {
     "Mexico": (23.63, -102.55),
 }
 
-# scraped data from internet
-scraped_alerts = []
-scraped_danger_stats = {"high": 0, "medium": 0, "low": 0, "safe": 0}
-scraped_country_stats = {c: 0 for c in COUNTRIES.keys()}
-
 # user-published news (via /publish)
 user_alerts = []
+
+# cache for scraped data (for serverless env)
+last_fetch_time = 0
+cached_alerts = []
+cached_danger_stats = {"high": 0, "medium": 0, "low": 0, "safe": 0}
+cached_country_stats = {c: 0 for c in COUNTRIES.keys()}
 
 
 def classify_danger(text: str) -> str:
@@ -153,28 +153,6 @@ def fetch_web():
             pass
     return data
 
-
-def update_data():
-    global scraped_alerts, scraped_danger_stats, scraped_country_stats
-    while True:
-        data = fetch_rss() + fetch_web()
-        scraped_alerts = data
-
-        scraped_danger_stats = {"high": 0, "medium": 0, "low": 0, "safe": 0}
-        scraped_country_stats = {c: 0 for c in COUNTRIES.keys()}
-
-        for a in data:
-            d = a["danger"]
-            if d in scraped_danger_stats:
-                scraped_danger_stats[d] += 1
-            c = a["country"]
-            if c in scraped_country_stats:
-                scraped_country_stats[c] += 1
-
-        time.sleep(60)
-
-
-threading.Thread(target=update_data, daemon=True).start()
 
 # ---------------- HTML TEMPLATES ----------------
 INDEX_HTML = """
@@ -453,7 +431,6 @@ function drawCharts(stats,countries){
       values.push(countries.values[i]);
     }
   }
-
   countryChart=new Chart(document.getElementById("countryPie"),{
     type:"pie",
     data:{labels:labels,datasets:[{data:values}]}
@@ -610,7 +587,7 @@ button{
 </html>
 """
 
-
+# ---------------- ROUTES ----------------
 @app.route("/")
 def index():
     return render_template_string(INDEX_HTML)
@@ -618,14 +595,33 @@ def index():
 
 @app.route("/data")
 def data():
-    # merge scraped + user alerts
-    combined_alerts = user_alerts + scraped_alerts  # user news on top
+    global last_fetch_time, cached_alerts, cached_danger_stats, cached_country_stats
 
-    # copy scraped stats
-    danger = scraped_danger_stats.copy()
-    countries = scraped_country_stats.copy()
+    # re-scrape news at most once every 60 seconds
+    if time.time() - last_fetch_time > 60 or not cached_alerts:
+        scraped = fetch_rss() + fetch_web()
 
-    # add user alerts
+        danger = {"high": 0, "medium": 0, "low": 0, "safe": 0}
+        countries = {c: 0 for c in COUNTRIES.keys()}
+
+        for a in scraped:
+            d = a["danger"]
+            if d in danger:
+                danger[d] += 1
+            c = a["country"]
+            if c in countries:
+                countries[c] += 1
+
+        cached_alerts = scraped
+        cached_danger_stats = danger
+        cached_country_stats = countries
+        last_fetch_time = time.time()
+
+    # start with cached stats
+    danger = cached_danger_stats.copy()
+    countries = cached_country_stats.copy()
+
+    # add user-published alerts
     for a in user_alerts:
         d = a["danger"]
         if d in danger:
@@ -633,6 +629,8 @@ def data():
         c = a["country"]
         if c in countries:
             countries[c] += 1
+
+    final_alerts = user_alerts + cached_alerts
 
     heatmap_points = []
     for name, count in countries.items():
@@ -646,7 +644,7 @@ def data():
             })
 
     return jsonify({
-        "alerts": combined_alerts,
+        "alerts": final_alerts,
         "danger_stats": danger,
         "countries": {
             "labels": list(countries.keys()),
